@@ -4,6 +4,7 @@
 #include <iomanip>
 #include <iostream>
 #include <sstream>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -80,6 +81,44 @@ static std::vector<ContigInput> read_fasta(const std::string& path) {
     if (!line.empty()) process_line();
     flush_contig();
     return out;
+}
+
+static std::string extract_gtf_attr(std::string_view attrs, std::string_view key) {
+    for (size_t pos = 0; pos < attrs.size(); ) {
+        while (pos < attrs.size() && (attrs[pos] == ' ' || attrs[pos] == '\t' || attrs[pos] == ';')) ++pos;
+        size_t ke = pos;
+        while (ke < attrs.size() && attrs[ke] != ' ' && attrs[ke] != '\t' && attrs[ke] != ';') ++ke;
+        size_t vb = ke;
+        while (vb < attrs.size() && (attrs[vb] == ' ' || attrs[vb] == '\t')) ++vb;
+        if (vb < attrs.size() && attrs[vb] == '"') {
+            size_t ve = attrs.find('"', vb + 1);
+            if (ve == std::string_view::npos) break;
+            if (attrs.substr(pos, ke - pos) == key) return std::string(attrs.substr(vb + 1, ve - vb - 1));
+            pos = attrs.find(';', ve + 1);
+        } else {
+            pos = attrs.find(';', vb);
+        }
+        if (pos == std::string_view::npos) break;
+        ++pos;
+    }
+    return {};
+}
+
+static std::string extract_gff3_attr(std::string_view attrs, std::string_view key) {
+    for (size_t pos = 0; pos < attrs.size(); ) {
+        while (pos < attrs.size() && (attrs[pos] == ' ' || attrs[pos] == '\t' || attrs[pos] == ';')) ++pos;
+        size_t semi = attrs.find(';', pos), end = (semi == std::string_view::npos) ? attrs.size() : semi;
+        size_t eq = attrs.find('=', pos);
+        if (eq != std::string_view::npos && eq < end && attrs.substr(pos, eq - pos) == key)
+            return std::string(attrs.substr(eq + 1, end - eq - 1));
+        if (semi == std::string_view::npos) break;
+        pos = semi + 1;
+    }
+    return {};
+}
+
+static std::string locus_group_key(size_t ci, char st, const std::string& id) {
+    return std::to_string(ci) + '\0' + st + '\0' + id;
 }
 
 static bool has_gff_or_gtf_ext(const std::string& path) {
@@ -162,27 +201,17 @@ static void load_rna_evidence(const std::string& path, std::vector<ContigInput>&
             if (s1 < 1 || e1 < s1 || s1 > L) continue;
             e1 = std::min(e1, L);
             uint32_t s = uint32_t(s1 - 1), e = uint32_t(e1);
-            std::string tid;
-            size_t tp = cols[8].find("transcript_id \"");
-            if (tp != std::string::npos) {
-                tp += 15;
-                size_t te = cols[8].find('"', tp);
-                if (te != std::string::npos) tid = cols[8].substr(tp, te - tp);
-            } else {
-                tp = cols[8].find("Parent=");
-                if (tp != std::string::npos) {
-                    tp += 7;
-                    size_t te = cols[8].find_first_of(";,", tp);
-                    tid = cols[8].substr(tp, te == std::string::npos ? std::string::npos : te - tp);
-                }
+            std::string tid = extract_gtf_attr(cols[8], "transcript_id");
+            if (tid.empty()) {
+                tid = extract_gff3_attr(cols[8], "Parent");
+                if (size_t c = tid.find(','); c != std::string::npos) tid.resize(c);
             }
             if (tid.empty()) continue;
             float cov = 2.0f;
-            size_t cp = cols[8].find("cov \"");
-            if (cp != std::string::npos) {
-                try { cov = std::max(1.0f, std::stof(cols[8].substr(cp + 5))); } catch (...) {}
+            if (std::string cs = extract_gtf_attr(cols[8], "cov"); !cs.empty()) {
+                try { cov = std::max(1.0f, std::stof(cs)); } catch (...) {}
             }
-            auto& rec = tx_map[tid];
+            auto& rec = tx_map[locus_group_key(it->second, st, tid)];
             if (std::get<3>(rec).empty()) {
                 std::get<0>(rec) = it->second;
                 std::get<1>(rec) = st;
@@ -264,19 +293,13 @@ static void load_protein_evidence(const std::string& path, std::vector<ContigInp
             uint32_t s = uint32_t(s1 - 1), e = uint32_t(e1);
             int ph = (cols[7] == "1") ? 1 : ((cols[7] == "2") ? 2 : 0);
             float ident = 0.70f;
-            size_t ip = cols[8].find("Identity=");
-            if (ip != std::string::npos) {
-                try { ident = std::clamp(std::stof(cols[8].substr(ip + 9)), 0.20f, 0.99f); } catch (...) {}
+            if (std::string is = extract_gff3_attr(cols[8], "Identity"); !is.empty()) {
+                try { ident = std::clamp(std::stof(is), 0.20f, 0.99f); } catch (...) {}
             }
-            std::string pid;
-            size_t pp = cols[8].find("Parent=");
-            if (pp != std::string::npos) {
-                pp += 7;
-                size_t pe = cols[8].find_first_of(";,", pp);
-                pid = cols[8].substr(pp, pe == std::string::npos ? std::string::npos : pe - pp);
-            }
+            std::string pid = extract_gff3_attr(cols[8], "Parent");
+            if (size_t c = pid.find(','); c != std::string::npos) pid.resize(c);
             if (pid.empty()) continue;
-            auto& rec = m_map[pid];
+            auto& rec = m_map[locus_group_key(it->second, st, pid)];
             if (std::get<2>(rec).empty()) { std::get<0>(rec) = it->second; std::get<1>(rec) = st; }
             std::get<2>(rec).push_back({s, e, ph, ident});
         }
