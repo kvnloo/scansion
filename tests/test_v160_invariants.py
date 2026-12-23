@@ -288,3 +288,96 @@ def test_hook_interrupt_leaves_no_orphan_process(tmp_path: Path):
     assert len(spawned) == 1
     assert spawned[0].poll() is not None, "scansion-core child was left running as an orphan after KeyboardInterrupt!"
     assert not og.exists()
+
+
+def test_all_n_intermediate_and_multi_non_acgt_invariance(tmp_path: Path):
+    """Intermediate-length all-N, empty, and all-IUPAC contigs must not shift canonical indices, OOF folds, or decoy shuffles."""
+    pytest.importorskip("onnxruntime")
+    ctgs = _make_multi_contig_spliced(20261222)
+    l0, l1 = len(ctgs[0][1]), len(ctgs[1][1])
+    mid_len = (l0 + l1) // 2
+    base_txt = "".join(f">{k}\n{v}\n" for k, v in ctgs)
+    iupac_mid = ("RYSWKMBDHV" * ((mid_len // 10) + 1))[:mid_len]
+    pad_mid = "N" * mid_len
+    pad_big = "N" * (max(l0, l1) + 50_000)
+    pre_big = "N" * (max(l0, l1) + 10_000)
+    post_lower = "n" * 500
+    variants = {
+        "base": base_txt,
+        "mid_n": base_txt + f">pad_mid\n{pad_mid}\n",
+        "big_n": base_txt + f">pad_big\n{pad_big}\n",
+        "multi": (
+            f">pre_big\n{pre_big}\n"
+            f">pre_empty\n\n"
+            f">pre_iupac\n{iupac_mid}\n"
+            + base_txt
+            + f">post_lower_n\n{post_lower}\n"
+        ),
+    }
+    paths = {k: tmp_path / f"{k}.fa" for k in variants}
+    for k, txt in variants.items():
+        paths[k].write_text(txt)
+
+    def _sig(res):
+        return sorted((g.chrom, g.strand, tuple(g.exons), round(g.score, 6)) for g in res.genes)
+
+    for mode in ("ab-initio", "universal"):
+        r0 = annotate(paths["base"], tmp_path / f"{mode}_base.gff3", threads=2, model=mode)
+        s0 = _sig(r0)
+        assert len(s0) > 0
+        for vk in ("mid_n", "big_n", "multi"):
+            rv = annotate(paths[vk], tmp_path / f"{mode}_{vk}.gff3", threads=2, model=mode)
+            assert _sig(rv) == s0, f"{mode}/{vk}: genes or scores diverged from base"
+            assert rv.diagnostics.n_genes_raw == r0.diagnostics.n_genes_raw
+            assert rv.diagnostics.n_genes_decoy == r0.diagnostics.n_genes_decoy
+            assert rv.diagnostics.fdr_score_threshold == r0.diagnostics.fdr_score_threshold
+            assert rv.universal_diagnostics == r0.universal_diagnostics, (
+                f"{mode}/{vk}: universal_diagnostics diverged: {rv.universal_diagnostics} != {r0.universal_diagnostics}"
+            )
+
+    cb = _locate_core_binary()
+    decoy_bytes = {}
+    for vk in ("base", "mid_n", "big_n", "multi"):
+        pdir = tmp_path / f"plan_{vk}"
+        pdir.mkdir()
+        subprocess.run(
+            [str(cb), "-i", str(paths[vk]), "-o", str(tmp_path / f"p_{vk}.gff3"), "--universal-plan", str(pdir), "-t", "2"],
+            check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        decoy_bytes[vk] = (pdir / "decoy_slices.fa").read_bytes()
+    assert len(decoy_bytes["base"]) > 0
+    for vk in ("mid_n", "big_n", "multi"):
+        assert decoy_bytes[vk] == decoy_bytes["base"], f"{vk}: decoy_slices.fa diverged from base"
+
+
+def test_all_n_single_contig_with_genes_and_all_n_only(tmp_path: Path):
+    """Prepending large all-N and empty contigs to a single real contig preserves ci=0, predictions, and decoy shuffles."""
+    pytest.importorskip("onnxruntime")
+    ctgs = _make_multi_contig_spliced(20261222)
+    single_seq = ctgs[0][1] + ctgs[1][1]
+    fa_base = tmp_path / "single_base.fa"
+    fa_pad = tmp_path / "single_pad.fa"
+    fa_base.write_text(f">chr1\n{single_seq}\n")
+    big_n = "N" * (len(single_seq) + 10_000)
+    fa_pad.write_text(f">pad_big\n{big_n}\n>pad_empty\n\n>chr1\n{single_seq}\n")
+
+    for mode in ("ab-initio", "universal"):
+        r0 = annotate(fa_base, tmp_path / f"s_{mode}_0.gff3", threads=2, model=mode)
+        r1 = annotate(fa_pad, tmp_path / f"s_{mode}_1.gff3", threads=2, model=mode)
+        s0 = sorted((g.chrom, g.strand, tuple(g.exons), round(g.score, 6)) for g in r0.genes)
+        s1 = sorted((g.chrom, g.strand, tuple(g.exons), round(g.score, 6)) for g in r1.genes)
+        assert len(s0) > 0
+        assert s1 == s0, f"single-contig {mode}: genes or scores diverged"
+        assert r1.universal_diagnostics == r0.universal_diagnostics
+
+    cb = _locate_core_binary()
+    p0, p1 = tmp_path / "sp0", tmp_path / "sp1"
+    p0.mkdir(); p1.mkdir()
+    subprocess.run([str(cb), "-i", str(fa_base), "-o", str(tmp_path / "sp0.gff3"), "--universal-plan", str(p0), "-t", "2"], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    subprocess.run([str(cb), "-i", str(fa_pad), "-o", str(tmp_path / "sp1.gff3"), "--universal-plan", str(p1), "-t", "2"], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert (p1 / "decoy_slices.fa").read_bytes() == (p0 / "decoy_slices.fa").read_bytes()
+
+    fa_only_n = tmp_path / "only_n.fa"
+    fa_only_n.write_text(">n0\n" + ("N" * 40_000) + "\n>n1\n\n")
+    rn = annotate(fa_only_n, tmp_path / "only_n.gff3", threads=2, model="ab-initio")
+    assert len(rn.genes) == 0 and rn.diagnostics.termination_reason == "short_input"

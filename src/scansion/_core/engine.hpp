@@ -1441,7 +1441,7 @@ inline AnnotateOutput run_scansion(std::vector<ContigInput>& contigs, const Engi
 
     if (!contigs.empty()) {
         const size_t n = contigs.size();
-        struct CKey { size_t idx; size_t len; uint64_t h0; uint64_t h1; bool flip; };
+        struct CKey { size_t idx; size_t len; uint64_t h0; uint64_t h1; bool flip; bool has_acgt; };
         std::vector<CKey> keys(n);
         for (size_t i = 0; i < n; ++i) {
             const auto& s = contigs[i].seq;
@@ -1458,13 +1458,16 @@ inline AnnotateOutput run_scansion(std::vector<ContigInput>& contigs, const Engi
             }
             // Dual independent 64-bit FNV-1a content hashes for O(1) deterministic ordering
             uint64_t h0 = 14695981039346656037ULL, h1 = 1099511628211ULL ^ 0x9e3779b97f4a7c15ULL;
+            bool has_acgt = false;
             for (uint8_t b : contigs[i].seq) {
+                if (b < 4) has_acgt = true;
                 h0 = (h0 ^ uint64_t(b)) * 1099511628211ULL;
                 h1 = (h1 ^ uint64_t(b + 17u)) * 6364136223846793005ULL + 1442695040888963407ULL;
             }
-            keys[i] = {i, L, h0, h1, flip};
+            keys[i] = {i, L, h0, h1, flip, has_acgt};
         }
         std::sort(keys.begin(), keys.end(), [&](const CKey& a, const CKey& b) {
+            if (a.has_acgt != b.has_acgt) return a.has_acgt;
             if (a.len != b.len) return a.len > b.len;
             if (a.h0 != b.h0) return a.h0 < b.h0;
             if (a.h1 != b.h1) return a.h1 < b.h1;
